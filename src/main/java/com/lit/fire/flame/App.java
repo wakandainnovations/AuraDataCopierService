@@ -267,7 +267,7 @@ public class App {
         System.out.println("Transferred " + count + " posts (" + linkCount + " entity links) from " + sourceTable + " (skipped " + skipped + " unscored or irrelevant rows)");
     }
 
-    private static Properties loadProperties() {
+    static Properties loadProperties() {
         Properties props = new Properties();
         try (InputStream input = App.class.getClassLoader().getResourceAsStream("application.properties")) {
             if (input == null) {
