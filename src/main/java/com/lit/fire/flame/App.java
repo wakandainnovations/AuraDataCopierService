@@ -77,6 +77,7 @@ public class App {
             NAME_TO_IDS_MAP.clear();
             loadEntityKeywords(connection);
             loadEntityNames(connection);
+            PostRetention.ensureTables(connection);
             System.out.println("Loaded " + KEYWORD_TO_IDS_MAP.size() + " entity keywords and " + NAME_TO_IDS_MAP.size() + " entity names.");
 
             transferData(connection, "instagram_posts", "Instagram", "id", "text", "timestamp", "author", "sentiment_score", "keyword", "permalink", "sentiment_category", false);
@@ -84,10 +85,21 @@ public class App {
             transferData(connection, "youtube_comments", "YouTube", "id", "text", "published_at", "author", "sentiment_score", "keyword", "permalink", "sentiment_category", true);
             transferData(connection, "reddit_posts", "Reddit", "id", "text", "created_at", "author", "sentiment_score", "keyword", "permalink", "sentiment_category", false);
 
+            // Posts older than the retention window go, after their counts are archived for the Whistle site.
+            PostRetention.purge(connection, retentionDays(props));
+
             System.out.println("[" + Instant.now() + "] Data consolidation complete.");
 
         } catch (SQLException e) {
             e.printStackTrace();
+        }
+    }
+
+    private static int retentionDays(Properties props) {
+        try {
+            return Integer.parseInt(props.getProperty("data.retention.days", String.valueOf(PostRetention.DEFAULT_DAYS)).trim());
+        } catch (NumberFormatException e) {
+            return PostRetention.DEFAULT_DAYS;
         }
     }
 
@@ -161,7 +173,10 @@ public class App {
                                      boolean matchEntityNames) throws SQLException {
         String selectSql = "SELECT " + idColumn + ", " + textColumn + ", " + dateColumn + ", " +
                            (authorColumn != null ? authorColumn + ", " : "") + sentimentScoreColumn + ", " + keywordColumn + ", " + permalinkColumn + ", " + sentimentCategoryColumn +
-                           " FROM " + sourceTable;
+                           " FROM " + sourceTable + " r" +
+                           // a post already purged (see PostRetention) that the collector fetched again: it is
+                           // already counted in the archive, so it must not come back into mentions
+                           " WHERE NOT EXISTS (SELECT 1 FROM purged_posts g WHERE g.platform = ? AND g.post_id = r." + idColumn + ")";
 
         // Upsert the mention itself. A mention is UNIQUE on post_id, so the same post matching
         // a second entity must reuse this row rather than insert a duplicate. RETURNING id gives
@@ -180,19 +195,14 @@ public class App {
         // this idempotent across re-runs and when the same post matches multiple entities.
         String linkSql = "INSERT INTO mention_entities (mention_id, managed_entity_id) VALUES (?, ?) ON CONFLICT (mention_id, managed_entity_id) DO NOTHING";
 
-        // For irrelevant posts, drop the entity links first (FK), then the mention itself.
-        String deleteLinksSql = "DELETE FROM mention_entities WHERE mention_id IN (SELECT id FROM mentions WHERE post_id = ?)";
-        String deleteSql = "DELETE FROM mentions WHERE post_id = ?";
-
         int count = 0;
         int linkCount = 0;
-        int deleteCount = 0;
+        int skipped = 0;
         try (PreparedStatement selectStmt = connection.prepareStatement(selectSql);
-             ResultSet rs = selectStmt.executeQuery();
              PreparedStatement upsertStmt = connection.prepareStatement(upsertSql);
-             PreparedStatement linkStmt = connection.prepareStatement(linkSql);
-             PreparedStatement deleteLinksStmt = connection.prepareStatement(deleteLinksSql);
-             PreparedStatement deleteStmt = connection.prepareStatement(deleteSql)) {
+             PreparedStatement linkStmt = connection.prepareStatement(linkSql)) {
+            selectStmt.setString(1, platform.toUpperCase());
+            ResultSet rs = selectStmt.executeQuery();
 
             while (rs.next()) {
                 String keyword = rs.getString(keywordColumn);
@@ -206,16 +216,8 @@ public class App {
                 String postId = rs.getString(idColumn);
 
                 int sentimentScore = rs.getInt(sentimentScoreColumn);
-                if (sentimentScore <= 0) { // Not relevant to the user — remove any existing row from the destination
-                    deleteLinksStmt.setString(1, postId);
-                    deleteLinksStmt.addBatch();
-                    deleteStmt.setString(1, postId);
-                    deleteStmt.addBatch();
-                    if (++deleteCount % BATCH_SIZE == 0) {
-                        deleteLinksStmt.executeBatch();
-                        deleteStmt.executeBatch();
-                        connection.commit();
-                    }
+                if (sentimentScore <= 0) { // Not scored yet, or not relevant: not copied. Nothing is deleted here;
+                    skipped++;              // old posts are removed only by PostRetention.
                     continue;
                 }
 
@@ -259,11 +261,10 @@ public class App {
                 }
             }
             linkStmt.executeBatch(); // Link remaining records
-            deleteLinksStmt.executeBatch(); // Unlink remaining irrelevant records
-            deleteStmt.executeBatch(); // Delete remaining irrelevant records
+            rs.close();
             connection.commit();
         }
-        System.out.println("Transferred " + count + " posts (" + linkCount + " entity links) from " + sourceTable + " (removed " + deleteCount + " irrelevant rows)");
+        System.out.println("Transferred " + count + " posts (" + linkCount + " entity links) from " + sourceTable + " (skipped " + skipped + " unscored or irrelevant rows)");
     }
 
     private static Properties loadProperties() {
