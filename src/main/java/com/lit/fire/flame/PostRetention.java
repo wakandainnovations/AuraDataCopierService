@@ -5,10 +5,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 /**
- * Deletes posts older than the retention window (data.retention.days, default 28) from `mentions`
- * (+ `mention_entities`) and from the collector's raw tables, after first folding them into small
+ * Moves posts older than the retention window (data.retention.days, default 28) out of `mentions`
+ * (+ `mention_entities`) and the collector's raw tables into `<table>_history` copies that keep every
+ * column except the post's text and links (see {@link #HISTORY_TABLES}), after first folding them into small
  * archive tables that are never deleted, so the Whistle site can still show a film's Whistle score,
  * its daily buzz / sentiment trend, its post counts and its breakdown panels years later.
  *
@@ -68,6 +72,22 @@ final class PostRetention {
         {"content_intent", "content_intent_overrides", "content_intent"},
     };
 
+    /**
+     * Post tables whose purged rows are kept in a {@code <table>_history} copy, without the columns listed:
+     * the post's own text and its links (post permalink, Instagram media/video URLs). Everything else (ids,
+     * author, dates, sentiment, engagement, classification, entity links) is kept, so per-author, per-language
+     * and per-day analysis still works on old posts. A history table gains any column later added to its live
+     * table, except these.
+     */
+    static final String[][] HISTORY_TABLES = {
+        {"mentions", "id", "content,permalink"},
+        {"mention_entities", "mention_id,managed_entity_id", ""},
+        {"x_posts", "id", "text,permalink"},
+        {"instagram_posts", "id", "text,permalink,media_url,video_url"},
+        {"youtube_comments", "id", "text,permalink"},
+        {"reddit_posts", "id", "title,text,permalink"},
+    };
+
     private PostRetention() {}
 
     static void ensureTables(Connection c) throws SQLException {
@@ -96,8 +116,131 @@ final class PostRetention {
             st.execute("CREATE TABLE IF NOT EXISTS archive_meta (key text PRIMARY KEY, value text NOT NULL)");
             st.execute("INSERT INTO archive_meta (key, value) VALUES ('breakdowns_since', now()::text) " +
                 "ON CONFLICT (key) DO NOTHING");
+            ensureHistoryTables(c, st);
         }
         c.commit();
+    }
+
+    private static void ensureHistoryTables(Connection c, Statement st) throws SQLException {
+        for (String[] h : HISTORY_TABLES) {
+            String table = h[0], history = table + "_history";
+            boolean created = !exists(c, history);
+            if (created) st.execute("CREATE TABLE " + history + " (archived_at timestamptz NOT NULL DEFAULT now())");
+            // Add the live table's columns the history lacks (all of them, the first time), minus the dropped ones.
+            List<String> dropped = Arrays.asList(h[2].split(","));
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a " +
+                    "WHERE a.attrelid = ?::regclass AND a.attnum > 0 AND NOT a.attisdropped " +
+                    "AND a.attname NOT IN (SELECT b.attname FROM pg_attribute b WHERE b.attrelid = ?::regclass " +
+                    "AND b.attnum > 0 AND NOT b.attisdropped) ORDER BY a.attnum")) {
+                ps.setString(1, table);
+                ps.setString(2, history);
+                List<String> add = new ArrayList<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        if (!dropped.contains(rs.getString(1))) add.add("ADD COLUMN \"" + rs.getString(1) + "\" " + rs.getString(2));
+                    }
+                }
+                if (!add.isEmpty()) st.execute("ALTER TABLE " + history + " " + String.join(", ", add));
+            }
+            if (created) {
+                st.execute("ALTER TABLE " + history + " ADD PRIMARY KEY (" + h[1] + ")");
+            }
+            // The history is read the way the live tables are: the same indexes (bar the primary key, and any
+            // on a dropped column), plus mentions by date.
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = ? " +
+                    "AND indexname NOT LIKE '%pkey' AND indexname NOT LIKE 'pk\\_%'")) {
+                ps.setString(1, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    List<String> defs = new ArrayList<>();
+                    while (rs.next()) defs.add(rs.getString(1));
+                    for (String def : defs) {
+                        String cols = def.substring(def.indexOf(" USING "));
+                        boolean usesDropped = false;
+                        for (String d : dropped) if (!d.isEmpty() && cols.matches("(?s).*\\b" + d + "\\b.*")) usesDropped = true;
+                        if (usesDropped) continue;
+                        String name = def.replaceFirst("(?s)^CREATE (UNIQUE )?INDEX (\\S+) .*", "$2") + "_hist";
+                        // Unique indexes are kept unique only where the live one was keyed on the post id.
+                        String unique = def.startsWith("CREATE UNIQUE") && cols.contains("post_id") ? "UNIQUE " : "";
+                        st.execute("CREATE " + unique + "INDEX IF NOT EXISTS " + name + " ON " + history + cols);
+                    }
+                }
+            }
+            if ("mentions".equals(table)) st.execute("CREATE INDEX IF NOT EXISTS mentions_history_post_date ON mentions_history (post_date)");
+        }
+        ensureAllViews(c, st);
+    }
+
+    /**
+     * Views {@code <table>_all}: the live table and its history as one, for reads that should span all time
+     * (counts, trends, spreaders). They have the live table's columns in its order, so {@code m.*} reads work;
+     * text and link columns are NULL for history rows. Each is a plain UNION ALL, with no filter on either side:
+     * only then does Postgres push a caller's join and WHERE (by entity, by post id) into both tables' indexes;
+     * a NOT EXISTS against history made it read both tables whole on every query (50x slower). A post is never
+     * in both: a purged post is not copied into mentions again, and a raw post the collector fetches again is
+     * deleted by the next purge (step 6), so at most it counts twice for under an hour.
+     */
+    private static void ensureAllViews(Connection c, Statement st) throws SQLException {
+        for (String[] h : HISTORY_TABLES) {
+            String table = h[0], history = table + "_history";
+            List<String> live = new ArrayList<>(), hist = new ArrayList<>();
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod), " +
+                    "EXISTS (SELECT 1 FROM pg_attribute b WHERE b.attrelid = ?::regclass AND b.attname = a.attname " +
+                    "AND b.attnum > 0 AND NOT b.attisdropped) " +
+                    "FROM pg_attribute a WHERE a.attrelid = ?::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum")) {
+                ps.setString(1, history);
+                ps.setString(2, table);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String col = "\"" + rs.getString(1) + "\"";
+                        live.add("r." + col);
+                        hist.add(rs.getBoolean(3) ? "h." + col : "NULL::" + rs.getString(2) + " AS " + col);
+                    }
+                }
+            }
+            st.execute("CREATE OR REPLACE VIEW " + table + "_all AS " +
+                "SELECT " + String.join(", ", live) + " FROM " + table + " r " +
+                "UNION ALL SELECT " + String.join(", ", hist) + " FROM " + history + " h");
+        }
+    }
+
+    /** Columns a history table shares with its live table: the ones copied into it. */
+    private static String historyColumns(Connection c, String table) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "SELECT string_agg('\"' || a.attname || '\"', ', ' ORDER BY a.attnum) FROM pg_attribute a " +
+                "WHERE a.attrelid = ?::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'archived_at'")) {
+            ps.setString(1, table + "_history");
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        }
+    }
+
+    /**
+     * Copies the posts in temp tables purge_mentions (id) and purge_raw (platform, post_id) into the history
+     * tables, without their text and links. {@code src} is the schema prefix the rows are read from ("" for the
+     * live tables). A row already in history is left as it is. Returns the mentions copied.
+     */
+    static int archiveHistory(Statement st, String src) throws SQLException {
+        Connection c = st.getConnection();
+        String cols = historyColumns(c, "mentions");
+        int mentions = st.executeUpdate("INSERT INTO mentions_history (" + cols + ") SELECT " + cols +
+            " FROM " + src + "mentions WHERE id IN (SELECT id FROM purge_mentions) ON CONFLICT DO NOTHING");
+        cols = historyColumns(c, "mention_entities");
+        st.executeUpdate("INSERT INTO mention_entities_history (" + cols + ") SELECT " + cols +
+            " FROM " + src + "mention_entities WHERE mention_id IN (SELECT id FROM purge_mentions) ON CONFLICT DO NOTHING");
+        for (String[] t : RAW_TABLES) {
+            String platform = t[0], table = t[1];
+            cols = historyColumns(c, table);
+            String prefixed = "r." + cols.replace(", ", ", r.");
+            st.executeUpdate("INSERT INTO " + table + "_history (" + cols + ") SELECT " + prefixed +
+                " FROM " + src + table + " r JOIN purge_raw pr ON pr.platform = '" + platform + "' AND pr.post_id = r.id " +
+                "ON CONFLICT DO NOTHING");
+        }
+        return mentions;
     }
 
     /** Archives and deletes everything older than {@code days}. One transaction: all of it or nothing. */
@@ -177,7 +320,10 @@ final class PostRetention {
             st.executeUpdate("INSERT INTO purged_posts (platform, post_id) SELECT platform, post_id FROM purge_raw " +
                 "ON CONFLICT DO NOTHING");
 
-            // 5. Delete. Raw rows by id list also removes copies the collector fetched again.
+            // 5. Keep the posts themselves, minus their text and links, in the *_history tables.
+            int kept = archiveHistory(st, "");
+
+            // 6. Delete. Raw rows by id list also removes copies the collector fetched again.
             st.executeUpdate("DELETE FROM mention_entities WHERE mention_id IN (SELECT id FROM purge_mentions)");
             int mentions = st.executeUpdate("DELETE FROM mentions WHERE id IN (SELECT id FROM purge_mentions)");
             long rawPurged = 0;
@@ -186,8 +332,9 @@ final class PostRetention {
                     "WHERE g.platform = '" + t[0] + "' AND g.post_id = r.id");
             }
             c.commit();
-            System.out.println("Post retention (" + days + " days): deleted " + mentions + " mentions and " + rawPurged +
-                " raw posts; " + archived + " daily and " + breakdowns + " breakdown archive rows written.");
+            System.out.println("Post retention (" + days + " days): moved " + mentions + " mentions (" + kept +
+                " new to mentions_history) and " + rawPurged + " raw posts to history without text and links; " +
+                archived + " daily and " + breakdowns + " breakdown archive rows written.");
         } catch (SQLException e) {
             c.rollback();
             throw e;
