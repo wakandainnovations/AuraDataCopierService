@@ -221,8 +221,9 @@ public class App {
                     continue;
                 }
 
+                // Same bands as the analyser's refinement passes: 75+ positive, 51-74 neutral, 1-50 negative.
                 String sentiment;
-                if (sentimentScore > 75) {
+                if (sentimentScore >= 75) {
                     sentiment = "POSITIVE";
                 } else if (sentimentScore <= 50) {
                     sentiment = "NEGATIVE";
