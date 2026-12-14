@@ -56,6 +56,8 @@ import java.util.List;
 final class PostRetention {
 
     static final int DEFAULT_DAYS = 28;
+    /** How long an old post that was never scored is kept after collection, for the analyser to score it. */
+    static final String UNSCORED_GRACE = "1 day";
 
     /** platform (as in mentions.platform), raw table, date column, AuraService collected key. */
     static final String[][] RAW_TABLES = {
@@ -116,6 +118,11 @@ final class PostRetention {
             st.execute("CREATE TABLE IF NOT EXISTS archive_meta (key text PRIMARY KEY, value text NOT NULL)");
             st.execute("INSERT INTO archive_meta (key, value) VALUES ('breakdowns_since', now()::text) " +
                 "ON CONFLICT (key) DO NOTHING");
+            // When each raw post was collected (the collector doesn't record it; the default fills it in), so an
+            // old post that was never scored can be purged once the analyser has had UNSCORED_GRACE to score it.
+            for (String[] t : RAW_TABLES) {
+                st.execute("ALTER TABLE " + t[1] + " ADD COLUMN IF NOT EXISTS collected_at timestamptz DEFAULT now()");
+            }
             ensureHistoryTables(c, st);
         }
         c.commit();
@@ -254,7 +261,9 @@ final class PostRetention {
             return;
         }
         try (Statement st = c.createStatement()) {
-            // 0. Raw rows due by their own date (scored ones only), not purged before.
+            // 0. Raw rows due by their own date, not purged before. Unscored ones too (the privacy page promises
+            //    text and links go after the retention window), but only once they've been collected for
+            //    UNSCORED_GRACE, so a post fetched when it's already old still gets a chance to be scored.
             st.execute("CREATE TEMP TABLE purge_raw (platform varchar(16) NOT NULL, post_id varchar(255) NOT NULL) ON COMMIT DROP");
             for (String[] t : RAW_TABLES) {
                 String platform = t[0], table = t[1], dateCol = t[2];
@@ -263,7 +272,8 @@ final class PostRetention {
                     ? "now() - make_interval(days => " + days + ")"
                     : "localtimestamp - make_interval(days => " + days + ")";
                 st.executeUpdate("INSERT INTO purge_raw SELECT DISTINCT '" + platform + "', r.id FROM " + table + " r " +
-                    "WHERE r." + dateCol + " < " + cutoff + " AND r.sentiment_score IS NOT NULL " +
+                    "WHERE r." + dateCol + " < " + cutoff + " " +
+                    "AND (r.sentiment_score IS NOT NULL OR r.collected_at < now() - interval '" + UNSCORED_GRACE + "') " +
                     "AND NOT EXISTS (SELECT 1 FROM purged_posts g WHERE g.platform = '" + platform + "' AND g.post_id = r.id)");
             }
             st.execute("CREATE INDEX ON purge_raw (platform, post_id)");
